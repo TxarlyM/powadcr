@@ -39,6 +39,25 @@ static const char *wav_mime = "audio/wav";
 /**
  * @brief Parser for Wav header data
  * for details see https://de.wikipedia.org/wiki/RIFF_WAVE
+ *
+ * Logic notes for `WAVAudioInfo` size fields:
+ * - `file_size` stores the full RIFF file size in bytes.
+ *   In the RIFF header this is written/read as `chunk_size = file_size - 8`.
+ * - `data_length` stores the WAV payload size (`data` chunk length).
+ * - `is_streamed` indicates unknown/unbounded payload length.
+ *
+ * Parsing behavior:
+ * - RIFF `chunk_size` is normalized to full `file_size` by adding 8.
+ * - If parsed `data_length` is `0` or very large (`>= 0x7fff0000`), the
+ *   stream is treated as streamed (`is_streamed=true`) and `data_length` is
+ *   normalized to `~0`.
+ *
+ * Writing behavior:
+ * - RIFF writes `file_size - 8` into the chunk-size field.
+ * - If `data_length==0` in non-streamed mode, it is derived from
+ *   `file_size - 36` (standard WAV relationship).
+ * - In streamed mode, `data_length` is written as max (`~0`) when not set.
+ * 
  * @author Phil Schatzmann
  * @copyright GPLv3
  *
@@ -53,7 +72,7 @@ class WAVHeader {
     return buffer.writeArray(data, data_len);
   }
 
-  /// Call begin when header data is complete to parse the data
+  /// Call when header data write is complete to parse the data
   bool parse() {
     LOGI("WAVHeader::begin: %u", (unsigned)buffer.available());
     this->data_pos = 0l;
@@ -107,18 +126,21 @@ class WAVHeader {
   void setAudioInfo(WAVAudioInfo info) { headerInfo = info; }
 
   /// Just write a wav header to the indicated outputbu
-  int writeHeader(Print *out) {
+  bool writeHeader(Print *out) {
     return writeHeader(out, headerInfo);
   }
 
   /// Just write a wav header with explicit info to the indicated output
-  int writeHeader(Print *out, const WAVAudioInfo &info) {
+  bool writeHeader(Print *out, const WAVAudioInfo &info) {
     writeRiffHeader(buffer, info);
     writeFMT(buffer, info);
     writeDataHeader(buffer, info);
     int len = buffer.available();
-    out->write(buffer.data(), buffer.available());
-    return len;
+    int written = out->write(buffer.data(), len);
+    if (written != len) {
+      LOGE("Failed to write WAV header to output: written %d of %d bytes", written, len);
+    }
+    return written == len;
   }
 
   /// Reset internal stored header information and buffer
@@ -229,7 +251,9 @@ class WAVHeader {
                        const WAVAudioInfo &info) {
     buffer.writeArray((uint8_t *)"RIFF", 4);
     // chunk_size = file_size - 8 (RIFF header size)
-    write32(buffer, info.file_size - 8);
+    uint32_t chunk_size = info.file_size > 8 ? info.file_size - 8 : 0;
+    LOGI("writeRiffHeader: file_size=%u riff_size=%u", info.file_size, chunk_size);
+    write32(buffer, chunk_size);
     buffer.writeArray((uint8_t *)"WAVE", 4);
   }
 
@@ -248,9 +272,13 @@ class WAVHeader {
   void writeDataHeader(BaseBuffer<uint8_t> &buffer, const WAVAudioInfo &info) {
     buffer.writeArray((uint8_t *)"data", 4);
     uint32_t data_length = info.data_length;
-    if (data_length == 0) {
+    if (headerInfo.is_streamed && data_length == 0) {
+      data_length = ~0;  // use max value for streamed data if not set
+    }
+    if (!headerInfo.is_streamed && info.file_size >= 36 && (data_length == 0 || data_length == ~0)) {
       data_length = info.file_size - 36;  // data length = file size - header size (36 bytes)
     }
+    LOGI("writeDataHeader: data_length=%u", data_length);
     write32(buffer, data_length);
     int offset = info.offset;
     if (offset > 0) {
@@ -304,20 +332,6 @@ class WAVDecoder : public AudioDecoder {
    *
    */
   WAVDecoder(AudioDecoderExt &dec, AudioFormat fmt) { setDecoder(dec, fmt); }
-
-  /// Destructor - cleanup embedded decoder reference
-  ~WAVDecoder() {
-    // Clean up embedded decoder if present
-    if (p_decoder != nullptr) {
-      try {
-        p_decoder->end();
-      } catch (...) {
-        // Ignore errors during cleanup
-      }
-      // NOTE: We do NOT delete p_decoder because it's externally managed
-      p_decoder = nullptr;
-    }
-  }
 
   /// Defines an optional decoder if the format is not PCM
   void setDecoder(AudioDecoderExt &dec, AudioFormat fmt) {
@@ -664,7 +678,11 @@ class WAVEncoder : public AudioEncoder {
 
     if (!header_written) {
       LOGI("Writing Header");
-      header.writeHeader(p_print, wav_info);
+      if (!header.writeHeader(p_print, wav_info)) {
+        LOGE("Failed to write WAV header");
+        is_open = false;
+        return 0;
+      }
       header_written = true;
     }
 

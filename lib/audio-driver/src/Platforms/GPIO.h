@@ -11,6 +11,12 @@
 
 namespace audio_driver {
 
+#if defined(ARDUINO_ARCH_RP2040)
+using PinModeType = PinMode;
+#else
+using PinModeType = uint8_t;
+#endif
+
 /**
  * @class GPIO
  * @brief Abstraction for digital GPIO pin operations.
@@ -24,9 +30,9 @@ class GPIO : public API_GPIO {
   GPIO() = default;
   bool begin(IDriverPins& pins) { return true; }
   void end() {}
-  void pinMode(int pin, int mode) { ::pinMode(pin, mode); }
+  void pinMode(int pin, int mode) { ::pinMode(pin, (PinModeType)mode); }
   bool digitalWrite(int pin, bool value) {
-    ::digitalWrite(pin, value);
+    ::digitalWrite(pin, value ? HIGH : LOW);
     return true;
   }
   bool digitalRead(int pin) { return ::digitalRead(pin); }

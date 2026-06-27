@@ -28,6 +28,9 @@ class TransformationReader {
   void begin(T* transform, Stream* source) {
     TRACED();
     active = true;
+    is_eof = false;
+    total_bytes_read = 0;
+    last_setup_buffer_size = 0;
     p_stream = source;
     p_transform = transform;
     if (transform == nullptr) {
@@ -38,14 +41,6 @@ class TransformationReader {
       LOGE("p_stream is NULL");
       active = false;
     }
-  }
-
-  /// Defines the read buffer size for individual reads
-  void resizeReadBuffer(int size) { buffer.resize(size); }
-  /// Defines the queue size for result
-  void resizeResultQueue(int size) {
-    result_queue_buffer.resize(size);
-    result_queue.begin();
   }
 
   size_t readBytes(uint8_t* data, size_t len) {
@@ -59,11 +54,82 @@ class TransformationReader {
       return 0;
     }
 
+    setupBuffers(len);
+
+    if (!is_eof) {
+      fillResultQueue(len);
+    }
+
+    int result_len = min((int)len, result_queue.available());
+    result_len = result_queue.readBytes(data, result_len);
+    LOGD("TransformationReader::readBytes: %d -> %d", (int)len, result_len);
+    total_bytes_read += result_len;
+    return result_len;
+  }
+
+  /// Fills the internal queue up to at least DEFAULT_BUFFER_SIZE bytes (if possible) and
+  /// reports the currently available queue size limited by max_read_size.
+  int available() {
+    if (!active || p_stream == nullptr || p_transform == nullptr) return 0;
+    if (is_eof) return result_queue.available();
+    setupBuffers(max_read_size);
+    fillResultQueue(max_read_size);
+    int available_bytes = result_queue.available();
+    LOGD("TransformationReader::available: %d", available_bytes);
+    return available_bytes > max_read_size ? max_read_size : available_bytes;
+  }
+
+  void end() {
+    result_queue_buffer.resize(0);
+    buffer.resize(0);
+    total_bytes_read = 0;
+    active = false;
+  }
+
+  /// Defines the queue size dependent on the read size
+  void setResultQueueFactor(int factor) { result_queue_factor = factor; }
+
+  /// Defines the queue size for result
+  void resizeResultQueue(int size) {
+    result_queue_buffer.resize(size);
+    result_queue.begin();
+  }
+
+  void setMaxReadSize(int size) { max_read_size = size; }
+
+  size_t getTotalBytesRead() const { return total_bytes_read; }
+
+ protected:
+  RingBuffer<uint8_t> result_queue_buffer{0};
+  QueueStream<uint8_t> result_queue{result_queue_buffer};  //
+  Stream* p_stream = nullptr;
+  Vector<uint8_t> buffer{0};  // we allocate memory only when needed
+  T* p_transform = nullptr;
+  bool active = false;
+  int result_queue_factor = 5;
+  int max_read_size = DEFAULT_BUFFER_SIZE;
+  int last_setup_buffer_size = 0;
+  bool is_eof = false;
+  size_t total_bytes_read = 0;
+
+  /// Defines the read buffer size for individual reads
+  void resizeReadBuffer(int size) { buffer.resize(size); }
+  
+  void setupBuffers(size_t len) {
+    if (len == last_setup_buffer_size) return;
+    LOGD("setupBuffers: %d", (int)len);
+    float byte_factor = p_transform->getByteFactor();
+    if (byte_factor <= 0.0f) {
+      LOGE("Invalid byte factor: %f", byte_factor);
+      byte_factor = 1.0f;
+    }
+
     // we read half the necessary bytes
-    if (buffer.size() == 0) {
-      int size = (0.5f / p_transform->getByteFactor() * len);
-      // process full samples/frames
-      size = size / 4 * 4;
+    int size = (0.5f / byte_factor * len);
+    // process full samples/frames
+    size = size / 4 * 4;
+    if (size <= 0) size = 4;
+    if (buffer.size() < size) {
       LOGI("read size: %d", size);
       buffer.resize(size);
     }
@@ -75,56 +141,65 @@ class TransformationReader {
       result_queue_buffer.resize(rb_size);
       result_queue.begin();
     }
+    last_setup_buffer_size = len;
+  }
 
-    if (result_queue.available() < len) {
-      Print* tmp = setupOutput();
-      int zero_count = 0;
-      while (result_queue.available() < len) {
-        int read_eff = p_stream->readBytes(buffer.data(), buffer.size());
-        if (read_eff > 0) {
-          zero_count = 0;  // reset 0 count
-          if (read_eff != buffer.size()) {
-            LOGD("readBytes %d -> %d", buffer.size(), read_eff);
-          }
-          int write_eff = p_transform->write(buffer.data(), read_eff);
-          if (write_eff != read_eff) {
-            LOGE("TransformationReader::write %d -> %d", read_eff, write_eff);
-          }
-        } else {
-          // limit the number of reads which provide 0;
-          if (++zero_count > MAX_ZERO_READ_COUNT) {
-            break;
-          }
-          // wait for some more data
-          delay(5);
-        }
-      }
-      restoreOutput(tmp);
+  /// Fills the result queue until at least len bytes are available or no more
+  /// input data arrives.
+  void fillResultQueue(size_t len) {
+    if (is_eof) return;
+    if (result_queue.available() >= len) return;
+    LOGD("fillResultQueue: %d", (int)len);
+
+    // Detect misconfigured buffer: if the ring buffer capacity is smaller than
+    // the requested len bytes we can never satisfy the condition and will loop
+    // forever. Issue an error and bail out early.
+    if ((int)len > result_queue_buffer.size()) {
+      LOGE("fillResultQueue: result_queue_buffer too small: %d < %d. "
+           "Increase result_queue_factor or call resizeReadResultQueue().",
+           result_queue_buffer.size(), (int)len);
+      return;
     }
 
-    int result_len = min((int)len, result_queue.available());
-    result_len = result_queue.readBytes(data, result_len);
-    LOGD("TransformationReader::readBytes: %d -> %d", (int)len, result_len);
-
-    return result_len;
+    Print* tmp = setupOutput();
+    int zero_count = 0;
+    while (result_queue.available() < len) {
+      // Detect buffer-full stall: if we can't write any more data but the
+      // queue is still below len, we must stop to avoid an endless loop.
+      if (result_queue.available() >= result_queue_buffer.size()) {
+        LOGE("fillResultQueue: result_queue full (%d) but target not reached "
+             "(%d/%d). Increase result_queue_factor or call "
+             "resizeReadResultQueue().",
+             result_queue_buffer.size(), result_queue.available(), (int)len);
+        break;
+      }
+      int read_size = buffer.size();
+      int read_eff = p_stream->readBytes(buffer.data(), read_size);
+      LOGD("readBytes from source: %d -> %d", read_size,read_eff);
+      if (read_eff > 0) {
+        zero_count = 0;  // reset 0 count
+        if (read_eff != buffer.size()) {
+          LOGD("readBytes %d -> %d", buffer.size(), read_eff);
+        }
+        int write_eff = p_transform->write(buffer.data(), read_eff);
+        if (write_eff != read_eff) {
+          LOGE("TransformationReader::write %d -> %d", read_eff, write_eff);
+        }
+      } else {
+        // limit the number of reads which provide 0;
+        if (++zero_count > MAX_ZERO_READ_COUNT) {
+          is_eof = true;
+          // Flush any buffered/final encoder bytes into result_queue.
+          p_transform->flush();
+          break;
+        }
+        // wait for some more data
+        delay(5);
+      }
+    }
+    LOGD("fillResultQueue available: %d", result_queue.available());
+    restoreOutput(tmp);
   }
-
-  void end() {
-    result_queue_buffer.resize(0);
-    buffer.resize(0);
-  }
-
-  /// Defines the queue size dependent on the read size
-  void setResultQueueFactor(int factor) { result_queue_factor = factor; }
-
- protected:
-  RingBuffer<uint8_t> result_queue_buffer{0};
-  QueueStream<uint8_t> result_queue{result_queue_buffer};  //
-  Stream* p_stream = nullptr;
-  Vector<uint8_t> buffer{0};  // we allocate memory only when needed
-  T* p_transform = nullptr;
-  bool active = false;
-  int result_queue_factor = 5;
 
   /// Makes sure that the data  is written to the array
   /// @param data
@@ -185,7 +260,7 @@ class ReformatBaseStream : public ModifyingStream {
   }
 
   int available() override {
-    return DEFAULT_BUFFER_SIZE;  // reader.availableForWrite();
+    return reader.available();
   }
 
   int availableForWrite() override {
@@ -193,6 +268,13 @@ class ReformatBaseStream : public ModifyingStream {
   }
 
   virtual float getByteFactor() = 0;
+
+  /// Called by TransformationReader when EOF is detected on the source stream.
+  /// Override in subclasses to flush any internally buffered encoder/decoder
+  /// data into the current output (which at that point is the result_queue).
+  /// Do NOT call the full end()/begin() cycle here – that would destroy the
+  /// reader's own buffers and reset the is_eof flag.
+  virtual void flush() {}
 
   void end() override {
     TRACED();
@@ -204,10 +286,17 @@ class ReformatBaseStream : public ModifyingStream {
   /// transformationReader().resizeResultQueue(size)
   void resizeReadResultQueue(int size) { reader.resizeResultQueue(size); }
 
+  /// same as resizeReadResultQueue(size)
+  void setReadResultQueueSize(int size) { reader.resizeResultQueue(size); }
+
+  /// Defines the read buffer size for individual reads: same as transformationReader().setMaxReadSize(size)
+  void setMaxReadSize(int size) { reader.setMaxReadSize(size); }
+
   /// Provides access to the TransformationReader
   virtual TransformationReader<ReformatBaseStream>& transformationReader() {
     return reader;
   }
+
 
  protected:
   TransformationReader<ReformatBaseStream> reader;

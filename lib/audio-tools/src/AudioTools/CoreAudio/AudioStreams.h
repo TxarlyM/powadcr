@@ -55,7 +55,7 @@ class AudioStreamWrapper : public AudioStream {
 
  protected:
   Stream *p_stream;
-  int32_t clientTimeout = URL_CLIENT_TIMEOUT;  // 60000;
+  int32_t clientTimeout = URL_CLIENT_TIMEOUT;  // 10000;
 };
 
 /**
@@ -71,6 +71,18 @@ class ModifyingStream : public AudioStream {
   virtual void setStream(Stream &in) = 0;
   /// Defines/Changes the output target
   virtual void setOutput(Print &out) = 0;
+
+  /// Defines/Changes the input & output and registers for audio change notifications
+  virtual void setStream(AudioStream &io) {
+    setStream(static_cast<Stream&>(io));
+    addNotifyAudioChange(io);
+  }
+
+  /// Defines/Changes the output target and registers for audio change notifications
+  virtual void setOutput(AudioOutput &out) {
+    setOutput(static_cast<Print&>(out));
+    addNotifyAudioChange(out);
+  }
 };
 
 /**
@@ -134,7 +146,7 @@ class MemoryStream : public AudioStream {
     return begin();
   }
 
-  /// resets the read pointer
+  /// resets the read pointer and write pointer if the memory is changeable
   bool begin() override {
     TRACED();
     write_pos = memoryCanChange() ? 0 : buffer_size;
@@ -144,6 +156,13 @@ class MemoryStream : public AudioStream {
     read_pos = 0;
     is_active = this->buffer != nullptr;
     return is_active;
+  }
+
+  /// Resets the read pointer
+  void rewind() {
+    if (buffer != nullptr && buffer_size > 0) {
+      read_pos = 0;
+    }
   }
 
   virtual size_t write(uint8_t byte) override {
@@ -181,7 +200,7 @@ class MemoryStream : public AudioStream {
       read_pos = rewind_pos;
       result = write_pos - read_pos;
       // call callback
-      if (rewind != nullptr) rewind();
+      if (rewind_cb != nullptr) rewind_cb();
     }
     return is_loop ? DEFAULT_BUFFER_SIZE : result;
   }
@@ -290,10 +309,17 @@ class MemoryStream : public AudioStream {
   virtual uint8_t *data() { return buffer; }
 
   /// update the write_pos (e.g. when we used data() to update the array)
-  virtual void setAvailable(size_t len) { this->write_pos = len; }
+  virtual bool setAvailable(size_t len) { 
+    if (len <= buffer_size) {
+      write_pos = len;
+      if (read_pos > write_pos) read_pos = write_pos;
+      return true;
+    }
+    return false;
+  }
 
   /// Callback which is executed when we rewind (in loop mode) to the beginning
-  void setRewindCallback(void (*cb)()) { this->rewind = cb; }
+  void setRewindCallback(void (*cb)()) { this->rewind_cb = cb; }
 
   /// Update the values  (buffer and size)
   void setValue(const uint8_t *buffer, int buffer_size,
@@ -313,7 +339,7 @@ class MemoryStream : public AudioStream {
   uint8_t *buffer = nullptr;
   MemoryType memory_type = RAM;
   bool is_loop = false;
-  void (*rewind)() = nullptr;
+  void (*rewind_cb)() = nullptr;
   bool is_active = false;
   bool owns_memory = true;
 
@@ -321,13 +347,44 @@ class MemoryStream : public AudioStream {
 
   void copy(MemoryStream &source) {
     if (this == &source) return;
-    if (source.memory_type == FLASH_RAM) {
-      setValue(source.buffer, source.buffer_size, source.memory_type);
-    } else {
-      setValue(nullptr, source.buffer_size, source.memory_type);
-      resize(buffer_size);
-      memcpy(buffer, source.buffer, buffer_size);
+
+    // Release currently owned mutable buffer.
+    if (memoryCanChange() && owns_memory && buffer != nullptr) {
+      free(buffer);
+      buffer = nullptr;
     }
+
+    // Shallow copy for FLASH memory source.
+    if (source.memory_type == FLASH_RAM) {
+      owns_memory = false;
+      setValue(source.buffer, source.buffer_size, source.memory_type);
+      is_active = source.is_active;
+      is_loop = source.is_loop;
+      rewind_pos = source.rewind_pos;
+      return;
+    }
+
+    // Deep copy for mutable source memory.
+    owns_memory = true;
+    setValue(nullptr, source.buffer_size, source.memory_type);
+    if (!resize(source.buffer_size)) {
+      setValue(nullptr, 0, source.memory_type);
+      is_active = false;
+      return;
+    }
+
+    if (source.buffer != nullptr && source.buffer_size > 0) {
+      memcpy(buffer, source.buffer, source.buffer_size);
+    }
+
+    write_pos = source.write_pos;
+    read_pos = source.read_pos;
+    if (write_pos > buffer_size) write_pos = buffer_size;
+    if (read_pos > write_pos) read_pos = write_pos;
+
+    is_active = source.is_active;
+    is_loop = source.is_loop;
+    rewind_pos = source.rewind_pos;
   }
 };
 
@@ -404,10 +461,16 @@ class GeneratedSoundStream : public AudioStream {
   }
 
   void setInput(SoundGenerator<T> &generator) {
-    this->generator_ptr = &generator;
+    this->p_generator = &generator;
   }
 
-  AudioInfo defaultConfig() { return this->generator_ptr->defaultConfig(); }
+  AudioInfo defaultConfig() {
+    if (p_generator == nullptr) {
+      LOGW("%s", source_not_defined_error);
+      return AudioInfo();
+    }
+    return this->p_generator->defaultConfig();
+  }
 
   void setAudioInfo(AudioInfo newInfo) override {
     if (newInfo.bits_per_sample != sizeof(T) * 8) {
@@ -419,12 +482,12 @@ class GeneratedSoundStream : public AudioStream {
   /// start the processing
   bool begin() override {
     TRACED();
-    if (generator_ptr == nullptr) {
+    if (p_generator == nullptr) {
       LOGE("%s", source_not_defined_error);
       return false;
     }
-    generator_ptr->begin();
-    notifyAudioChange(generator_ptr->audioInfo());
+    p_generator->begin();
+    notifyAudioChange(p_generator->audioInfo());
     active = true;
     return active;
   }
@@ -432,12 +495,12 @@ class GeneratedSoundStream : public AudioStream {
   /// start the processing
   bool begin(AudioInfo cfg) {
     TRACED();
-    if (generator_ptr == nullptr) {
+    if (p_generator == nullptr) {
       LOGE("%s", source_not_defined_error);
       return false;
     }
-    generator_ptr->begin(cfg);
-    notifyAudioChange(generator_ptr->audioInfo());
+    p_generator->begin(cfg);
+    notifyAudioChange(p_generator->audioInfo());
     active = true;
     return active;
   }
@@ -445,11 +508,19 @@ class GeneratedSoundStream : public AudioStream {
   /// stop the processing
   void end() override {
     TRACED();
-    generator_ptr->end();
+    if (p_generator != nullptr) {
+      p_generator->end();
+    }
     active = true;  // legacy support - most sketches do not call begin
   }
 
-  AudioInfo audioInfo() override { return generator_ptr->audioInfo(); }
+  AudioInfo audioInfo() override {
+    if (p_generator == nullptr) {
+      LOGE("%s", source_not_defined_error);
+      return AudioStream::audioInfo();
+    }
+    return p_generator->audioInfo();
+  }
 
   /// This is unbounded so we just return the buffer size
   virtual int available() override { return active ? buffer_size : 0; }
@@ -457,11 +528,17 @@ class GeneratedSoundStream : public AudioStream {
   /// privide the data as byte stream
   size_t readBytes(uint8_t *data, size_t len) override {
     if (!active) return 0;
+    if (p_generator == nullptr) {
+      return 0;
+    }
     LOGD("GeneratedSoundStream::readBytes: %u", (unsigned int)len);
-    return generator_ptr->readBytes(data, len);
+    return p_generator->readBytes(data, len);
   }
 
-  bool isActive() { return active && generator_ptr->isActive(); }
+  bool isActive() { 
+    if (p_generator == nullptr) return false;
+    return active && p_generator->isActive(); 
+  }
 
   operator bool() override { return isActive(); }
 
@@ -472,7 +549,7 @@ class GeneratedSoundStream : public AudioStream {
 
  protected:
   bool active = true;  // support for legacy sketches
-  SoundGenerator<T> *generator_ptr;
+  SoundGenerator<T> *p_generator = nullptr;
   int buffer_size =
       DEFAULT_BUFFER_SIZE * 100;  // there is no reason to limit this
   const char *source_not_defined_error = "Source not defined";
@@ -1172,7 +1249,7 @@ class Throttle : public ModifyingStream {
  * @copyright GPLv3
  */
 
-template <typename T>
+template <typename T=int16_t, typename SumT=float>
 class InputMixer : public AudioStream {
  public:
   InputMixer() = default;
@@ -1181,7 +1258,7 @@ class InputMixer : public AudioStream {
   int add(Stream &in, int weight = 100) {
     streams.push_back(&in);
     weights.push_back(weight);
-    total_weights += weight;
+    recalculateWeights();
     return streams.indexOf(&in);
   }
 
@@ -1219,6 +1296,7 @@ class InputMixer : public AudioStream {
   void end() override {
     streams.clear();
     weights.clear();
+    gains.clear();
     result_vect.clear();
     current_vect.clear();
     total_weights = 0.0;
@@ -1242,7 +1320,7 @@ class InputMixer : public AudioStream {
 
     if (len > 0) {
       // result_len must be full frames
-      result_len = len * frame_size / frame_size;
+      result_len = (len / frame_size) * frame_size;;
       // replace sample based with vector based implementation
       // readBytesSamples((T*)data, result_len));
       result_len = readBytesVector((T *)data, result_len);
@@ -1305,11 +1383,12 @@ class InputMixer : public AudioStream {
  protected:
   Vector<Stream *> streams{0};
   Vector<int> weights{0};
+  Vector<float> gains{0};
   int total_weights = 0;
   int frame_size = 4;
   bool limit_available_data = false;
   int retry_count = 5;
-  Vector<int> result_vect;
+  Vector<SumT> result_vect;
   Vector<T> current_vect;
 
   /// Recalculate the weights
@@ -1319,31 +1398,31 @@ class InputMixer : public AudioStream {
       total += weights[j];
     }
     total_weights = total;
+    gains.resize(weights.size());
+    for (int j = 0; j < weights.size(); j++) {
+      gains[j] = total_weights == 0 ? 0.0f : static_cast<float>(weights[j]) / total_weights;
+    }
   }
 
   /// mixing using a vector of samples
   int readBytesVector(T *p_data, int byteCount) {
     int samples = byteCount / sizeof(T);
-    result_vect.resize(samples);
-    current_vect.resize(samples);
+    if (result_vect.size() < samples) result_vect.resize(samples);
+    if (current_vect.size() < samples) current_vect.resize(samples);
     int stream_count = size();
-    resultClear();
+    resultClear(samples);
     int samples_eff_max = 0;
     for (int j = 0; j < stream_count; j++) {
       if (weights[j] > 0) {
         int samples_eff =
             readSamples(streams[j], current_vect.data(), samples, retry_count);
         if (samples_eff > samples_eff_max) samples_eff_max = samples_eff;
-        // if all weights are 0.0 we stop to output
-        float factor = total_weights == 0.0f
-                           ? 0.0f
-                           : static_cast<float>(weights[j]) / total_weights;
-        resultAdd(factor);
+        resultAdd(gains[j], samples_eff);
       }
     }
     // copy result
-    for (int j = 0; j < samples; j++) {
-      p_data[j] = result_vect[j];
+    for (int j = 0; j < samples_eff_max; j++) {
+      p_data[j] = static_cast<T>(result_vect[j]);
     }
     return samples_eff_max * sizeof(T);
   }
@@ -1357,15 +1436,15 @@ class InputMixer : public AudioStream {
     return result;
   }
 
-  void resultAdd(float fact) {
-    for (int j = 0; j < current_vect.size(); j++) {
-      current_vect[j] *= fact;
-      result_vect[j] += current_vect[j];
+  void resultAdd(float fact, int samples_eff) {
+    // only accumulate samples that were actually read; tail is already zeroed
+    for (int j = 0; j < samples_eff; j++) {
+      result_vect[j] += static_cast<SumT>(current_vect[j] * fact);
     }
   }
 
-  void resultClear() {
-    memset(result_vect.data(), 0, sizeof(int) * result_vect.size());
+  void resultClear(int samples) {
+    memset(result_vect.data(), 0, sizeof(SumT) * samples);
   }
 };
 
@@ -1648,13 +1727,13 @@ class FilteredStream : public ModifyingStream {
   FilteredStream(Stream &stream, int channels) : ModifyingStream() {
     this->channels = channels;
     setStream(stream);
-    p_converter = new ConverterNChannels<T, TF>(channels);
+    converter.setChannels(channels);
   }
   FilteredStream(Print &stream) : ModifyingStream() { setOutput(stream); }
   FilteredStream(Print &stream, int channels) : ModifyingStream() {
     this->channels = channels;
     setOutput(stream);
-    p_converter = new ConverterNChannels<T, TF>(channels);
+    converter.setChannels(channels);
   }
 
   virtual ~FilteredStream() { end(); }
@@ -1669,10 +1748,6 @@ class FilteredStream : public ModifyingStream {
   bool begin(AudioInfo info) {
     setAudioInfo(info);
     this->channels = info.channels;
-    if (p_converter != nullptr && p_converter->getChannels() != channels) {
-      LOGE("Inconsistent number of channels");
-      return false;
-    }
     return begin();
   }
 
@@ -1681,31 +1756,24 @@ class FilteredStream : public ModifyingStream {
       LOGE("channels must not be 0");
       return false;
     }
-    if (p_converter == nullptr) {
-      p_converter = new ConverterNChannels<T, TF>(channels);
-    }
+    converter.setChannels(channels);
     return AudioStream::begin();
   }
 
   void end() override {
     ModifyingStream::end();
-    if (p_converter != nullptr) {
-      delete p_converter;
-      p_converter = nullptr;
-    }
   }
 
   virtual size_t write(const uint8_t *data, size_t len) override {
-    if (p_converter == nullptr) return 0;
-    size_t result = p_converter->convert((uint8_t *)data, len);
+    if (p_print == nullptr) return 0;
+    size_t result = converter.convert((uint8_t *)data, len);
     return p_print->write(data, result);
   }
 
   size_t readBytes(uint8_t *data, size_t len) override {
-    if (p_converter == nullptr) return 0;
     if (p_stream == nullptr) return 0;
     size_t result = p_stream->readBytes(data, len);
-    result = p_converter->convert(data, result);
+    result = converter.convert(data, result);
     return result;
   }
 
@@ -1715,6 +1783,7 @@ class FilteredStream : public ModifyingStream {
   }
 
   virtual int availableForWrite() override {
+    if (p_print == nullptr) return 0;
     return p_print->availableForWrite();
   }
 
@@ -1722,11 +1791,7 @@ class FilteredStream : public ModifyingStream {
   /// number of channels must have been defined before we can call this
   /// function.
   void setFilter(int channel, Filter<TF> *filter) {
-    if (p_converter != nullptr) {
-      p_converter->setFilter(channel, filter);
-    } else {
-      LOGE("p_converter is null");
-    }
+    converter.setFilter(channel, filter);
   }
 
   /// defines the filter for an individual channel - the first channel is 0. The
@@ -1740,7 +1805,7 @@ class FilteredStream : public ModifyingStream {
   int channels = 0;
   Stream *p_stream = nullptr;
   Print *p_print = nullptr;
-  ConverterNChannels<T, TF> *p_converter = nullptr;
+  ConverterNChannels<T, TF> converter{0};
 };
 
 /// Callback function type for activity state changes
